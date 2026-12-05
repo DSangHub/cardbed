@@ -1,0 +1,182 @@
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, idempotency-key",
+};
+
+interface IssueRequest {
+  utid: string;
+  amountUsd: number;
+  recipientEmail?: string;
+  recipientFirstName?: string;
+  recipientLastName?: string;
+  giftWrapTheme?: string;
+  giftMessage?: string;
+  sendEmail?: boolean; // false = render inside Cardbed's Digital Bed UI
+  idempotencyKey: string;
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+
+  try {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+    const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+
+    // 1. Authenticate calling buyer via their Supabase JWT
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader) {
+      return jsonResponse({ error: "Missing Authorization header" }, 401);
+    }
+
+    const userClient = createClient(supabaseUrl, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const { data: { user }, error: authError } = await userClient.auth.getUser();
+    if (authError || !user) {
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+
+    const body: IssueRequest = await req.json();
+    const idempotencyKey = req.headers.get("idempotency-key") || body.idempotencyKey;
+
+    if (!body.utid || !body.amountUsd || !idempotencyKey) {
+      return jsonResponse({ error: "utid, amountUsd, and idempotencyKey are required" }, 400);
+    }
+
+    // Service-role client for SECURITY DEFINER ledger RPCs
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
+
+    // 2. Atomically lock wallet, verify funds, and debit ledger
+    const { data: reservationRows, error: reserveError } = await adminClient.rpc(
+      "reserve_tango_redemption",
+      {
+        p_user_id: user.id,
+        p_amount_usd: Number(body.amountUsd.toFixed(2)),
+        p_utid: body.utid,
+        p_recipient_contact: body.recipientEmail || user.email || "in_app_vault",
+        p_gift_wrap_theme: body.giftWrapTheme || "classic_gold",
+        p_gift_message: body.giftMessage || null,
+        p_idempotency_key: idempotencyKey,
+      }
+    );
+
+    if (reserveError) {
+      return jsonResponse({ error: reserveError.message }, 400);
+    }
+
+    const reservation = reservationRows[0];
+
+    // Return cached result if this idempotencyKey was already processed
+    if (reservation.already_existed) {
+      return jsonResponse({
+        transferId: reservation.transfer_id,
+        status: reservation.existing_status,
+        referenceOrderID: reservation.existing_order_id,
+        credentials: reservation.existing_credentials,
+      }, 200);
+    }
+
+    // 3. Call Tango Card RaaS v2 POST /orders
+    const tangoBaseUrl = Deno.env.get("TANGO_BASE_URL") || "https://integration-api.tangocard.com/raas/v2";
+    const platformName = Deno.env.get("TANGO_PLATFORM_NAME")!;
+    const platformKey = Deno.env.get("TANGO_PLATFORM_KEY")!;
+    const basicAuth = btoa(`${platformName}:${platformKey}`);
+
+    const sendEmail = body.sendEmail ?? false;
+    const tangoPayload: Record<string, unknown> = {
+      accountIdentifier: Deno.env.get("TANGO_ACCOUNT_ID")!,
+      customerIdentifier: Deno.env.get("TANGO_CUSTOMER_ID")!,
+      amount: Number(body.amountUsd.toFixed(2)),
+      utid: body.utid,
+      sendEmail,
+      externalRefID: reservation.transfer_id, // Ties Tango order 1:1 to our transfer UUID
+      sender: {
+        firstName: "Cardbed",
+        lastName: "Vault",
+        email: "gifts@cardbed.com",
+      },
+      recipient: {
+        email: body.recipientEmail || user.email,
+        firstName: body.recipientFirstName || "Cardbed",
+        lastName: body.recipientLastName || "Member",
+      },
+    };
+
+    if (body.giftMessage) {
+      tangoPayload.message = body.giftMessage;
+    }
+
+    let tangoResponse: Response;
+    try {
+      tangoResponse = await fetch(`${tangoBaseUrl}/orders`, {
+        method: "POST",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "Authorization": `Basic ${basicAuth}`,
+        },
+        body: JSON.stringify(tangoPayload),
+      });
+    } catch (networkErr) {
+      // Network/timeout ambiguity: leave as 'processing' so background reconciler checks GET /orders
+      return jsonResponse({
+        transferId: reservation.transfer_id,
+        status: "processing",
+        message: "Order submitted; awaiting confirmation from issuer.",
+      }, 202);
+    }
+
+    const tangoData = await tangoResponse.json();
+
+    // 4a. Deterministic 4xx rejection from Tango -> Execute compensating ledger refund
+    if (tangoResponse.status >= 400 && tangoResponse.status < 500) {
+      const reason = tangoData?.message || `Tango HTTP ${tangoResponse.status}`;
+      await adminClient.rpc("refund_failed_tango_redemption", {
+        p_transfer_id: reservation.transfer_id,
+        p_failure_reason: reason,
+      });
+      return jsonResponse({ error: "Gift card issuance rejected", details: reason }, 422);
+    }
+
+    // 4b. Upstream 5xx error -> Leave in 'processing' for safe reconciliation
+    if (!tangoResponse.ok) {
+      return jsonResponse({
+        transferId: reservation.transfer_id,
+        status: "processing",
+        message: "Temporary issuer delay; order queued for verification.",
+      }, 202);
+    }
+
+    // 5. Success -> Save Tango referenceOrderID and reward credentials to Digital Bed
+    const rewardCredentials = tangoData.reward || {};
+    await adminClient
+      .from("gift_transfers")
+      .update({
+        status: "minted_tango",
+        tango_reference_order_id: tangoData.referenceOrderID,
+        tango_credentials: rewardCredentials,
+      })
+      .eq("id", reservation.transfer_id);
+
+    return jsonResponse({
+      transferId: reservation.transfer_id,
+      status: "minted_tango",
+      referenceOrderID: tangoData.referenceOrderID,
+      credentials: rewardCredentials, // Contains redemptionLink, cardNumber, pin, etc.
+    }, 200);
+  } catch (err) {
+    return jsonResponse({ error: (err as Error).message }, 500);
+  }
+});
+
+function jsonResponse(payload: unknown, status: number): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
