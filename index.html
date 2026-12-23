@@ -177,7 +177,7 @@
               <span>+ Buy / Load Gift Credit</span>
             </button>
 
-            <button onclick="simulateThirtyDays()" class="inline-flex items-center gap-2 px-4 py-3 rounded-2xl text-sm font-medium bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 transition" title="Fast-forward 30 days of daily compounding interest">
+            <button id="simulate-btn" onclick="simulateThirtyDays()" class="inline-flex items-center gap-2 px-4 py-3 rounded-2xl text-sm font-medium bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 transition" title="Fast-forward 30 days of daily compounding interest">
               <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"></polygon><line x1="19" y1="5" x2="19" y2="19"></line></svg>
               <span>Simulate +30 Days Yield</span>
             </button>
@@ -497,12 +497,14 @@
         </p>
 
         <!-- Simulated Barcode -->
-        <div class="bg-white rounded-xl p-3 flex flex-col items-center justify-center space-y-1">
+        <div id="minted-demo-barcode" class="bg-white rounded-xl p-3 flex flex-col items-center justify-center space-y-1">
           <div class="w-full h-12 bg-[repeating-linear-gradient(90deg,#000,#000_2px,#fff_2px,#fff_5px,#000_5px,#000_6px,#fff_6px,#fff_9px)]"></div>
           <span id="minted-card-number" class="font-mono text-xs font-bold text-slate-900 tracking-widest">6182 9401 7732 1049</span>
         </div>
 
-        <div class="grid grid-cols-2 gap-2 pt-1">
+        <div id="minted-live" class="hidden space-y-2"></div>
+
+        <div id="minted-demo-details" class="grid grid-cols-2 gap-2 pt-1">
           <div class="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
             <span class="block text-[10px] uppercase text-slate-400">Security PIN</span>
             <span id="minted-pin" class="font-mono text-sm font-bold text-white">8492</span>
@@ -631,7 +633,7 @@
       const total = getTotalBalance();
       // Slightly accelerated visual micro-tick for clear UX demonstration
       const perSecondRate = (total * APY_RATE) / (365 * 86400);
-      state.liveMicroOffset += perSecondRate * 25;
+      state.liveMicroOffset += perSecondRate * (state.live ? 0.25 : 25); // real rate when live
       updateBalanceDisplay();
     }, 250);
 
@@ -655,6 +657,10 @@
     // =========================================================================
     // RENDER VAULT CARDS & LEDGER
     // =========================================================================
+    function esc(value) {
+      return String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+    }
+
     function renderVaultCards() {
       const grid = document.getElementById('vault-cards-grid');
       const activeCards = state.cards.filter(c => c.balance > 0);
@@ -715,9 +721,9 @@
             <div class="min-w-0">
               <div class="flex items-center gap-2">
                 <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase border ${badgeStyles}">${item.type.replace('_', ' ')}</span>
-                <p class="text-sm font-semibold text-white truncate">${item.title}</p>
+                <p class="text-sm font-semibold text-white truncate">${esc(item.title)}</p>
               </div>
-              <p class="text-xs font-mono text-slate-400 truncate mt-1">${item.subtitle}</p>
+              <p class="text-xs font-mono text-slate-400 truncate mt-1">${esc(item.subtitle)}</p>
             </div>
             <div class="text-right shrink-0">
               <span class="font-mono text-sm font-bold ${isPositive ? 'text-emerald-400' : 'text-slate-200'}">${amountFormatted}</span>
@@ -1086,5 +1092,9 @@
       updateBalanceDisplay();
     });
   </script>
+  <!-- With no keys in config.js the page stays a simulated demo -->
+  <script src="config.js"></script>
+  <script src="credentials.js"></script>
+  <script src="live.js"></script>
 </body>
 </html>

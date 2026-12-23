@@ -1,0 +1,10 @@
+project_id = "cardbed"
+
+# These three are not called by a signed-in user. Each does its own check:
+# Stripe signature, unguessable gift token, and CRON_SECRET respectively.
+[functions.stripe-webhook]
+verify_jwt = false
+[functions.claim-gift]
+verify_jwt = false
+[functions.reconcile-orders]
+verify_jwt = false
