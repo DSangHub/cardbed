@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex" />
+  <meta name="referrer" content="no-referrer" />
+  <title>You have a gift | Cardbed</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased min-h-screen flex items-center justify-center p-4">
+  <main id="gift" class="w-full max-w-sm rounded-3xl bg-slate-900 border-2 border-amber-400/60 p-6 space-y-5 text-center">
+    <p class="font-extrabold text-lg">cardbed<span class="text-amber-400">.com</span></p>
+    <h1 id="title" class="text-2xl font-bold">Loading your gift</h1>
+    <p id="amount" class="font-mono text-5xl font-extrabold"></p>
+    <p id="message" class="text-slate-300 break-words"></p>
+    <div id="card" class="space-y-2 text-left"></div>
+    <p id="status" role="status" class="text-sm text-slate-400"></p>
+    <button id="open" class="hidden w-full py-3.5 rounded-2xl font-bold bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950">Unwrap gift</button>
+  </main>
+  <script src="config.js"></script>
+  <script src="credentials.js"></script>
+  <script>
+    const { supabaseUrl, supabaseKey } = window.CARDBED_CONFIG;
+    const token = location.hash.slice(1);
+    const $ = (id) => document.getElementById(id);
+    const borders = { gold: 'border-amber-400/60', emerald: 'border-emerald-400/60', rose: 'border-rose-400/60', indigo: 'border-indigo-400/60' };
+
+    async function post(path, body) {
+      const res = await fetch(`${supabaseUrl}${path}`, {
+        method: 'POST',
+        headers: { apikey: supabaseKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+      return data;
+    }
+
+    async function load() {
+      const gift = supabaseUrl && token ? await post('/rest/v1/rpc/peek_gift', { p_token: token }) : null;
+      if (!gift || gift.status === 'cancelled') {
+        $('title').textContent = gift ? 'The sender cancelled this gift' : 'Gift not found';
+        $('status').textContent = gift ? '' : 'Check that you opened the full link.';
+        return;
+      }
+      $('gift').classList.replace(borders.gold, borders[gift.theme] || borders.gold);
+      $('title').textContent = `${gift.brand} gift card`;
+      $('amount').textContent = `$${Number(gift.amount).toFixed(2)}`;
+      $('message').textContent = gift.message ? `“${gift.message}”` : '';
+      if (gift.status !== 'pending_claim') $('open').textContent = 'Show gift card';
+      $('open').classList.remove('hidden');
+    }
+
+    $('open').onclick = async () => {
+      $('open').disabled = true;
+      $('status').textContent = 'Opening your gift';
+      try {
+        const result = await post('/functions/v1/claim-gift', { token });
+        if (result.status === 'minted_tango') {
+          CardbedCredentials.render($('card'), result.credentials, result.orderId);
+          $('open').classList.add('hidden');
+          $('status').textContent = 'Keep this link private. Anyone who has it can see this card.';
+        } else {
+          $('open').textContent = 'Check again';
+          $('status').textContent = 'Your card is being issued. Check again in a few minutes.';
+        }
+      } catch (err) {
+        $('status').textContent = err.message;
+      }
+      $('open').disabled = false;
+    };
+
+    load().catch((err) => {
+      $('title').textContent = 'Your gift could not be loaded';
+      $('status').textContent = err.message;
+    });
+  </script>
+</body>
+</html>
